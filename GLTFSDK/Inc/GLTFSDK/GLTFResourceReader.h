@@ -67,6 +67,7 @@ namespace Microsoft
                 return data;
             }
 
+            // Throws ValidationException if an accessor's stride or buffer view range is invalid.
             template<typename T>
             std::vector<T> ReadBinaryData(const Document& gltfDocument, const Accessor& accessor) const
             {
