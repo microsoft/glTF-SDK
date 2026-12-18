@@ -66,21 +66,20 @@ namespace
             throw ValidationException("Accessor" + id + " byteoffset (" + std::to_string(byteOffset) + ") is larger than bufferview byte length (" + byteLength + ")");
         }
 
-        // Check the multiplication in accessor.GetByteLength() for overflow
-        size_t testAccessorByteLength;
-        if (!Validation::SafeMultiplication(static_cast<size_t>(count),
-                (static_cast<size_t>(Accessor::GetComponentTypeSize(componentType) *
-                Accessor::GetTypeCount(accessorType))),
-            testAccessorByteLength))
+        const size_t elementSize = static_cast<size_t>(Accessor::GetComponentTypeSize(componentType)) *
+            Accessor::GetTypeCount(accessorType);
+        const size_t stride = bufferView.byteStride ? bufferView.byteStride.Get() : elementSize;
+        if (stride < elementSize)
         {
-            throw ValidationException("Accessor" + id + " byte length too large");
+            throw ValidationException("Accessor" + id + " byte stride is smaller than the element size");
         }
 
-        size_t byteLength = static_cast<size_t>(count * Accessor::GetComponentTypeSize(componentType) * Accessor::GetTypeCount(accessorType));
-
-        if (testAccessorByteLength != byteLength)
+        size_t byteLength = 0U;
+        if (count > 0U &&
+            (!Validation::SafeMultiplication(count - 1U, stride, byteLength) ||
+             !Validation::SafeAddition(byteLength, elementSize, byteLength)))
         {
-            throw ValidationException("Accessor" + id + " byte length safe value does not match actual value");
+            throw ValidationException("Accessor" + id + " byte length too large");
         }
 
         size_t totalAccessorRange;
@@ -96,13 +95,13 @@ namespace
             throw ValidationException("Accessor" + id + " byte offset + byte length (" + std::to_string(byteOffset) + " + " + accessorByteLengthStr + ") greater than buffer view (" + bvByteLength + ")");
         }
 
+        Validation::ValidateBufferView(bufferView, buffer);
+
         short accessorComponentTypeSize = Accessor::GetComponentTypeSize(componentType);
         if ((byteOffset + bufferView.byteOffset) % accessorComponentTypeSize != 0)
         {
             throw ValidationException("Accessor" + id + ": the accessor offset must be a multiple of the size of the accessor component type.");
         }
-
-        Validation::ValidateBufferView(bufferView, buffer);
     }
 
     void ValidateVertexCount(const MeshMode mode, const size_t count, const std::string& type)
@@ -273,6 +272,11 @@ void Validation::ValidateAccessorTypes(
 
 void Validation::ValidateAccessor(const Document& gltfDocument, const Accessor& accessor)
 {
+    if (accessor.sparse.count > accessor.count)
+    {
+        throw ValidationException("Accessor " + accessor.id + " sparse count exceeds accessor count");
+    }
+
     if (!accessor.bufferViewId.empty())
     {
         const BufferView& bufferView = gltfDocument.bufferViews.Get(accessor.bufferViewId);

@@ -577,6 +577,131 @@ namespace Microsoft
                     Assert::IsTrue(output == expectedReadOutput);
                 }
 
+                GLTFSDK_TEST_METHOD(GLTFResourceReaderTests, TestSparseCountExceedsAccessorCount)
+                {
+                    auto doc = Deserialize(sparse_emptybufferview_json);
+                    auto accessor = doc.accessors.Get("0");
+                    accessor.count = 1U;
+                    auto stream = std::make_shared<StreamReaderWriter>();
+                    auto output = stream->GetOutputStream("buffer.bin");
+                    const uint8_t bytes[6] = { 3U, 3U, 0U, 1U, 0U, 0U };
+                    output->write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+                    GLTFResourceReader reader(stream);
+
+                    Assert::ExpectException<ValidationException>([&]()
+                    {
+                        reader.ReadBinaryData<uint8_t>(doc, accessor);
+                    });
+                }
+
+                GLTFSDK_TEST_METHOD(GLTFResourceReaderTests, TestInterleavedAccessorBounds)
+                {
+                    for (const size_t bufferLength : { 8U, 12U })
+                    {
+                        Buffer buffer;
+                        buffer.id = "0";
+                        buffer.uri = "buffer.bin";
+                        buffer.byteLength = bufferLength;
+                        BufferView view;
+                        view.id = "0";
+                        view.bufferId = buffer.id;
+                        view.byteLength = 8U;
+                        view.byteStride = 8U;
+                        Accessor accessor;
+                        accessor.bufferViewId = view.id;
+                        accessor.componentType = COMPONENT_FLOAT;
+                        accessor.type = TYPE_SCALAR;
+                        accessor.count = 2U;
+                        Document doc;
+                        doc.buffers.Append(buffer);
+                        doc.bufferViews.Append(view);
+                        auto stream = std::make_shared<StreamReaderWriter>();
+                        auto output = stream->GetOutputStream("buffer.bin");
+                        const float bytes[3] = { 1.f, 0.f, 2.f };
+                        output->write(reinterpret_cast<const char*>(bytes), bufferLength);
+                        GLTFResourceReader reader(stream);
+
+                        Assert::ExpectException<ValidationException>([&]()
+                        {
+                            reader.ReadBinaryData<float>(doc, accessor);
+                        });
+
+                        if (bufferLength == 12U)
+                        {
+                            view.byteLength = 12U;
+                            doc.bufferViews.Replace(view);
+                            Assert::IsTrue(reader.ReadBinaryData<float>(doc, accessor) == std::vector<float>({ 1.f, 2.f }));
+
+                            accessor.count = 1U;
+                            view.byteLength = 4U;
+                            doc.bufferViews.Replace(view);
+                            Assert::IsTrue(reader.ReadBinaryData<float>(doc, accessor) == std::vector<float>({ 1.f }));
+
+                            accessor.count = 0U;
+                            view.byteLength = 0U;
+                            doc.bufferViews.Replace(view);
+                            Assert::IsTrue(reader.ReadBinaryData<float>(doc, accessor).empty());
+                        }
+                    }
+                }
+
+                GLTFSDK_TEST_METHOD(GLTFResourceReaderTests, TestSparseInterleavedViewBounds)
+                {
+                    auto stream = std::make_shared<StreamReaderWriter>();
+                    auto output = stream->GetOutputStream("buffer.bin");
+                    const uint8_t bytes[32] = {};
+                    output->write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+                    GLTFResourceReader reader(stream);
+
+                    for (const char* viewId : { "0", "1" })
+                    {
+                        auto doc = Deserialize(sparse_json_interleaved);
+                        auto view = doc.bufferViews.Get(viewId);
+                        view.byteLength = 4U;
+                        doc.bufferViews.Replace(view);
+                        const auto accessor = doc.accessors.Get("0");
+
+                        Assert::ExpectException<ValidationException>([&]()
+                        {
+                            reader.ReadBinaryData<uint8_t>(doc, accessor);
+                        });
+                    }
+                }
+
+                GLTFSDK_TEST_METHOD(GLTFResourceReaderTests, TestInterleavedAccessorStrideAndOverflow)
+                {
+                    Buffer buffer;
+                    buffer.id = "0";
+                    buffer.byteLength = (std::numeric_limits<size_t>::max)();
+                    BufferView view;
+                    view.id = "0";
+                    view.bufferId = buffer.id;
+                    view.byteLength = buffer.byteLength;
+                    Accessor accessor;
+                    accessor.bufferViewId = view.id;
+                    accessor.componentType = COMPONENT_FLOAT;
+                    accessor.type = TYPE_VEC2;
+                    accessor.count = 2U;
+                    Document doc;
+                    doc.buffers.Append(buffer);
+                    auto stream = std::make_shared<StreamReaderWriter>();
+                    GLTFResourceReader reader(stream);
+
+                    view.byteStride = 4U;
+                    doc.bufferViews.Append(view);
+                    Assert::ExpectException<ValidationException>([&]()
+                    {
+                        reader.ReadBinaryData<float>(doc, accessor);
+                    });
+
+                    view.byteStride = (std::numeric_limits<size_t>::max)();
+                    doc.bufferViews.Replace(view);
+                    Assert::ExpectException<ValidationException>([&]()
+                    {
+                        reader.ReadBinaryData<float>(doc, accessor);
+                    });
+                }
+
                 GLTFSDK_TEST_METHOD(GLTFResourceReaderTests, TestReadFloatData)
                 {
                     auto readerWriter = std::make_shared<const StreamReaderWriter>();
@@ -798,6 +923,61 @@ namespace Microsoft
                     Assert::AreEqual<float>(data[5], -1.f);
                 }
 
+                // Negative regression: an accessor whose declared element
+                // count, when multiplied by its type component count, is not
+                // representable as size_t must be rejected with a
+                // GLTFException rather than silently allocating an
+                // undersized buffer that the sparse-write loop would then
+                // overrun.
+                GLTFSDK_TEST_METHOD(GLTFResourceReaderTests, TestSparseAccessor_RejectsUnrepresentableElementCount)
+                {
+                    Accessor accessor;
+                    accessor.id = "0";
+                    accessor.componentType = COMPONENT_FLOAT;
+                    accessor.type = TYPE_VEC3;
+                    // VEC3 has typeCount = 3. Pick a count whose product
+                    // with 3 overflows size_t (max()/3 + 1) * 3 wraps to a
+                    // small number.
+                    accessor.count = (std::numeric_limits<size_t>::max)() / 3U + 1U;
+                    accessor.sparse.count = 1U;
+                    accessor.sparse.indicesComponentType = COMPONENT_UNSIGNED_INT;
+                    accessor.sparse.indicesBufferViewId = "0";
+                    accessor.sparse.valuesBufferViewId = "1";
+
+                    BufferView indicesView;
+                    indicesView.id = "0";
+                    indicesView.bufferId = "0";
+                    indicesView.byteLength = sizeof(uint32_t);
+                    BufferView valuesView;
+                    valuesView.id = "1";
+                    valuesView.bufferId = "0";
+                    valuesView.byteOffset = sizeof(uint32_t);
+                    valuesView.byteLength = 3U * sizeof(float);
+
+                    Buffer buffer;
+                    buffer.id = "0";
+                    buffer.uri = "buffer.bin";
+                    buffer.byteLength = indicesView.byteLength + valuesView.byteLength;
+
+                    Document doc;
+                    doc.buffers.Append(buffer);
+                    doc.bufferViews.Append(indicesView);
+                    doc.bufferViews.Append(valuesView);
+                    doc.accessors.Append(accessor);
+
+                    auto stream = std::make_shared<StreamReaderWriter>();
+                    auto streamOutput = stream->GetOutputStream("buffer.bin");
+                    uint32_t idx = 0U;
+                    float values[3] = { 0.f, 0.f, 0.f };
+                    streamOutput->write(reinterpret_cast<char*>(&idx), sizeof(idx));
+                    streamOutput->write(reinterpret_cast<char*>(values), sizeof(values));
+
+                    GLTFResourceReader reader(stream);
+                    Assert::ExpectException<GLTFException>([&]()
+                    {
+                        reader.ReadBinaryData<float>(doc, accessor);
+                    });
+                }
             };
         }
     }
